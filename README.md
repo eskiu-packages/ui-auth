@@ -24,7 +24,7 @@
 
 ---
 
-`auth` signs people in to an [ui](https://github.com/eskiu-packages/ui) app with any provider of
+`auth` signs people in to a [ui](https://github.com/eskiu-packages/ui) app with any provider of
 OAuth 2.0 or OpenID Connect, and asks for a fingerprint or a face.
 
 - **The system's browser.** The password is typed there, with the sessions and password manager
