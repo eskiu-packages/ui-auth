@@ -1,0 +1,142 @@
+// <auth> with no device: the messages of OAuth against RFC 7636's example and the answers a
+// provider gives, and a whole sign-in with the platform's side as stand-ins.
+import <io>;
+import <mem>;
+import <string>;
+import <json>;
+import <url>;
+import <net>;
+import <time>;
+import <ui>;
+import <auth>;
+
+int commands;
+string opened;
+string native_word;
+
+void check(bool ok, string what) {
+    if (!ok) { printf("FAIL %s\n", what); exit(1); }
+}
+
+#ifndef AUTH_LOOPBACK
+void auth_native_open(string url, string redirect, string state, int private_session) { free(opened); opened = ui_copy(url); }
+void auth_native_cancel() { commands++; }
+#else
+void ui_native_emit(string channel, string payload) { free(native_word); native_word = ui_copy(payload); }
+#endif
+int biometric_native_kind() { return BiometricFace; }
+void biometric_native_check(string reason, int allow_passcode) { check(strcmp(reason, "Open") == 0 && allow_passcode == 1, "the check's arguments"); }
+
+void messages() {
+    // RFC 7636, appendix B.
+    string challenge = auth_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    check(strcmp(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM") == 0, "S256 challenge");
+    free(challenge);
+    string one = _auth_random();
+    string two = _auth_random();
+    check(strlen(one) == 43 && strcmp(one, two) != 0, "random values");
+    free(one); free(two);
+    AuthConfig config = AuthConfig{authorize_url: "https://id.example/authorize?tenant=a", token_url: "https://id.example/token",
+                                   client_id: "me", scope: "openid email", redirect: "tasks://auth", extra: "prompt=login"};
+    string url = _auth_authorize_url(config, "tasks://auth", "st", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    check(strcmp(url, "https://id.example/authorize?tenant=a&response_type=code&client_id=me&redirect_uri=tasks%3A%2F%2Fauth"
+                      "&scope=openid%20email&state=st&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+                      "&code_challenge_method=S256&prompt=login") == 0, "the first URL");
+    free(url);
+    string form = _auth_token_form(config, "authorization_code", "a/b", "tasks://auth", "v");
+    check(strcmp(form, "grant_type=authorization_code&code=a%2Fb&redirect_uri=tasks%3A%2F%2Fauth&code_verifier=v&client_id=me") == 0, "the exchange");
+    free(form);
+    form = _auth_token_form(config, "refresh_token", "r", null, null);
+    check(strcmp(form, "grant_type=refresh_token&refresh_token=r&client_id=me") == 0, "the refresh");
+    free(form);
+    check(_auth_is_redirect("tasks://auth?code=1", "tasks://auth") && _auth_is_redirect("tasks://auth/?code=1", "tasks://auth") &&
+          !_auth_is_redirect("tasks://authors?code=1", "tasks://auth") && !_auth_is_redirect("tasks://au", "tasks://auth"), "the redirect");
+    *JsonValue keep = null;
+    AuthResult r = _auth_read_tokens(200, "{\"access_token\":\"A\",\"expires_in\":3599,\"refresh_token\":\"R\",\"token_type\":\"Bearer\"}", null, &keep);
+    check(r.ok && strcmp(r.access_token, "A") == 0 && r.expires_in == 3599 && strcmp(r.refresh_token, "R") == 0 && r.id_token == null, "tokens");
+    JsonValue_free(keep);
+    r = _auth_read_tokens(400, "{\"error\":\"invalid_grant\",\"error_description\":\"expired\"}", null, &keep);
+    check(!r.ok && strcmp(r.error, "invalid_grant") == 0 && strcmp(r.description, "expired") == 0, "a refusal");
+    JsonValue_free(keep);
+    r = _auth_read_tokens(502, "<html>", null, &keep);
+    check(!r.ok && keep == null, "no JSON");
+    r = _auth_read_tokens(200, "{\"access_token\":7}", null, &keep);
+    check(!r.ok, "a token that is not text");
+    JsonValue_free(keep);
+    r = _auth_read_tokens(0, null, "offline", &keep);
+    check(strcmp(r.error, "offline") == 0, "no network");
+}
+
+*Auth auth;
+int results;
+bool last_ok;
+String last;
+int status;
+
+void record(*uint8 bytes, int length) { ui_complete(ui.sequence); }
+
+// The state parameter of the first URL.
+string state_of(string url) {
+    String state;
+    url_query_get(url, "state", &state);
+    return state.data;
+}
+
+void sign_in() {
+    Ui runtime;
+    ui_init(&runtime, record);
+    // A provider whose code goes to the app's server.
+    ui_mount() {
+        auth = use_auth(AuthConfig{authorize_url: "https://id.example/a", client_id: "me", redirect: "tasks://auth"}, void(AuthResult r) {
+            results++;
+            last_ok = r.ok;
+            last.clear();
+            last.append(r.ok ? r.code : r.error);
+            if (r.ok) { check(strlen(r.verifier) == 43 && r.redirect != null, "what the server needs"); }
+        });
+        use_biometrics(void(int s) { status = s; });
+        Text(auth.busy ? "busy" : "ready");
+    }
+    ui_frame();
+    check(auth.sign_in() && !auth.sign_in() && auth.busy, "one at a time");
+#ifdef AUTH_LOOPBACK
+    string base = auth.redirect;
+#else
+    string base = "tasks://auth";
+#endif
+    string state = ui_copy(auth.state);
+    ui_set_link(ui_copy(textf("%s?code=evil&state=other", base)));
+    check(results == 0 && ui_link() == null, "a link with another state is dropped");
+    ui_set_link(ui_copy(textf("%s?code=C1&state=%s", base, state)));
+    check(results == 1 && last_ok && strcmp(last.data, "C1") == 0 && !auth.busy && ui_link() == null, "the code");
+    ui_set_link("tasks://list");
+    check(strcmp(ui_link(), "tasks://list") == 0, "other links go on");
+    ui_frame();
+    auth.sign_in();
+    ui_event_native("auth", "cancelled");
+    check(results == 2 && !last_ok && strcmp(last.data, "cancelled") == 0, "cancelled");
+    auth.sign_in();
+    string link = ui_copy(textf("link %s?error=access_denied&state=%s", ui_copy(auth.redirect), auth.state));
+    ui_event_native("auth", link);
+    check(results == 3 && strcmp(last.data, "access_denied") == 0, "refused by the provider");
+    auth.sign_in();
+    auth.cancel();
+    check(results == 4 && strcmp(last.data, "cancelled") == 0, "cancelled by the app");
+    ui_event_native("auth", "cancelled");
+    check(results == 4, "nothing more after it");
+    check(biometric_kind() == BiometricFace, "kind");
+    biometric_check("Open", true);
+    ui_event_native("biometric", "ok");
+    check(status == BiometricOk, "recognized");
+    ui_event_native("biometric", "locked");
+    check(status == BiometricLocked, "locked");
+    auth.sign_in();
+    ui_shutdown();
+}
+
+int main() {
+    messages();
+    sign_in();
+    printf("PASS auth\n");
+    return 0;
+}
