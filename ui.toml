@@ -1,0 +1,13 @@
+# What an app that depends on this package gets. An app's own ui.toml wins for the same key,
+# so it can say in its own words why it uses Face ID.
+[ios]
+frameworks = ["AuthenticationServices", "LocalAuthentication"]
+
+[ios.plist]
+NSFaceIDUsageDescription = "Confirms that it is you"
+
+[android]
+permissions = ["android.permission.USE_BIOMETRIC"]
+
+[macos]
+frameworks = ["AuthenticationServices", "LocalAuthentication"]
