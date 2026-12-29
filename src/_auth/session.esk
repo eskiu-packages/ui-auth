@@ -1,0 +1,195 @@
+// _auth/session.esk: a block's sign-in (part of auth.esk).
+
+#ifndef AUTH_LOOPBACK
+// The platform's side (native/ios, native/macos, native/android, native/web): opens `url` in
+// the system's browser. The answer comes on the "auth" channel: "link URL", "cancelled" or
+// "error TEXT". On Android the link comes to the app instead (use_link_handler).
+extern void auth_native_open(string url, string redirect, string state, int private_session);
+extern void auth_native_cancel();
+#endif
+#ifdef __wasm__
+// The page's address, as a copy.
+extern string auth_native_origin();
+#endif
+
+// A block's way to sign in (use_auth). `busy` from sign_in or refresh to the result.
+struct Auth {
+    bool busy;
+    AuthConfig config; fn(AuthResult)->void on_result;
+    string state; string verifier; string redirect; int request; *Signal<int> version;
+}
+
+void _auth_free_config(*AuthConfig c) {
+    free(c.authorize_url); free(c.token_url); free(c.client_id); free(c.scope); free(c.redirect);
+    free(c.web_redirect); free(c.extra); free(c.client_secret);
+    *c = AuthConfig{};
+}
+
+string _auth_kept(string text) { return text == null ? null : ui_copy(text); }
+
+void _auth_release(escaping fn(AuthResult)->void handler) { free_closure(handler); }
+
+void _auth_forget(*Auth self) {
+    free(self.state); free(self.verifier); free(self.redirect);
+    self.state = null; self.verifier = null; self.redirect = null;
+    self.request = 0;
+    self.busy = false;
+}
+
+// Tells the app, which may start another from its handler.
+void _auth_finish(*Auth self, AuthResult result) {
+    string state = self.state;
+    string verifier = self.verifier;
+    string redirect = self.redirect;
+    self.state = null; self.verifier = null; self.redirect = null;
+    self.request = 0;
+    self.busy = false;
+    self.version.set(self.version.value + 1);
+    self.on_result(result);
+    free(state); free(verifier); free(redirect);
+}
+
+void _auth_ask_tokens(*Auth self, string form) {
+    self.request = ui_fetch(FetchRequest{url: self.config.token_url, method: "POST", body: form,
+                                         headers: "Content-Type: application/x-www-form-urlencoded\nAccept: application/json"},
+                            void(FetchResult answer) {
+        *JsonValue keep = null;
+        AuthResult result = _auth_read_tokens(answer.status, answer.body, answer.error, &keep);
+        _auth_finish(self, result);
+        if (keep != null) { JsonValue_free(keep); }
+    });
+}
+
+// The browser came back to `link`. False when it is not this sign-in's.
+bool _auth_came_back(*Auth self, string link) {
+    if (self.state == null || self.request != 0 || !_auth_is_redirect(link, self.redirect)) { return false; }
+    string query = _auth_query(link);
+    defer free(query);
+    String state; String code; String error; String description;
+    defer state.free();
+    defer code.free();
+    defer error.free();
+    defer description.free();
+    url_query_get(query, "state", &state);
+    // A link made by someone else to sign the person in to another account.
+    if (hash_equal_str(state.cstr(), self.state) != 1) { return true; }
+    if (url_query_get(query, "error", &error) == 1) {
+        url_query_get(query, "error_description", &description);
+        _auth_finish(self, AuthResult{error: error.cstr(), description: description.len > 0 ? description.cstr() : null});
+        return true;
+    }
+    if (url_query_get(query, "code", &code) != 1 || code.len == 0) {
+        _auth_finish(self, AuthResult{error: "the provider gave no code"});
+        return true;
+    }
+    if (self.config.token_url == null) {
+        _auth_finish(self, AuthResult{ok: true, code: code.cstr(), verifier: self.verifier, redirect: self.redirect});
+        return true;
+    }
+    string form = _auth_token_form(self.config, "authorization_code", code.cstr(), self.redirect, self.verifier);
+    _auth_ask_tokens(self, form);
+    free(form);
+    return true;
+}
+
+void _auth_event(*Auth self, string payload) {
+    if (self.state == null || self.request != 0) { return; }
+    if (strncmp(payload, "link ", 5) == 0) { _auth_came_back(self, payload + 5); return; }
+    if (strncmp(payload, "error ", 6) == 0) { _auth_finish(self, AuthResult{error: payload + 6}); return; }
+    if (strcmp(payload, "cancelled") == 0) { _auth_finish(self, AuthResult{error: "cancelled"}); }
+}
+
+// Opens the provider's page. The result comes to use_auth's handler; false when one is already
+// going on. Call it from a press: browsers block windows opened by themselves.
+bool Auth_sign_in(*Auth self) {
+    if (self.busy) { return false; }
+    self.busy = true;
+    self.version.set(self.version.value + 1);
+    self.state = _auth_random();
+    self.verifier = _auth_random();
+#ifdef AUTH_LOOPBACK
+    *_AuthLoopback server = _auth_loopback_open(self.config.port);
+    if (server == null) { _auth_finish(self, AuthResult{error: "the port for the way back is taken"}); return true; }
+    self.redirect = ui_copy(textf("http://127.0.0.1:%d/", server.port));
+#elif defined(__wasm__)
+    self.redirect = self.config.web_redirect != null ? ui_copy(self.config.web_redirect) : auth_native_origin();
+#else
+    if (self.config.redirect == null) { _auth_finish(self, AuthResult{error: "AuthConfig has no redirect"}); return true; }
+    self.redirect = ui_copy(self.config.redirect);
+#endif
+    string url = _auth_authorize_url(self.config, self.redirect, self.state, self.verifier);
+#ifdef AUTH_LOOPBACK
+    _auth_loopback_start(server, self.state);
+    ui_open_url(url);
+#else
+    auth_native_open(url, self.redirect, self.state, self.config.private_session ? 1 : 0);
+#endif
+    free(url);
+    return true;
+}
+
+// Asks for new tokens with the refresh token of an earlier sign-in, with no browser. The result
+// may bring another refresh_token, which replaces it. "invalid_grant" means it is no longer
+// good: sign in again. False when something is already going on.
+bool Auth_refresh(*Auth self, string refresh_token) {
+    if (self.busy || self.config.token_url == null || refresh_token == null) { return false; }
+    self.busy = true;
+    self.version.set(self.version.value + 1);
+    string form = _auth_token_form(self.config, "refresh_token", refresh_token, null, null);
+    _auth_ask_tokens(self, form);
+    free(form);
+    return true;
+}
+
+// Stops what is going on, with the result "cancelled". On Linux and Windows the app cannot
+// know that the person closed the browser: give them a way to cancel.
+void Auth_cancel(*Auth self) {
+    if (!self.busy) { return; }
+    _auth_stop(self);
+    _auth_finish(self, AuthResult{error: "cancelled"});
+}
+
+void _auth_stop(*Auth self) {
+    if (self.request != 0) { ui_fetch_cancel(self.request); return; }
+    if (self.state == null) { return; }
+#ifdef AUTH_LOOPBACK
+    _auth_loopback_stop();
+#else
+    auth_native_cancel();
+#endif
+}
+
+// Signing in for the block that calls it, which must stay mounted while the browser is open.
+// `on_result` gets what comes of sign_in and refresh. One sign-in at a time in the whole app.
+*Auth use_auth(AuthConfig config, escaping fn(AuthResult)->void on_result) {
+    static int tag;
+    *Slot slot = ui_slot(10, &tag);
+    *Auth self = (*Auth)slot.data;
+    if (self == null) {
+        self = alloc<Auth>(1);
+        self.version = signal_new<int>(0);
+        slot.data = self;
+        slot.dispose = void() {
+            if (self.busy) { _auth_stop(self); }
+            _auth_forget(self);
+            _auth_free_config(&self.config);
+            _auth_release(self.on_result);
+            self.version.free();
+            free(self);
+        };
+    } else { _auth_release(self.on_result); }
+    self.on_result = on_result;
+    self.version.get();
+    // What is going on keeps the configuration it started with.
+    if (!self.busy) {
+        _auth_free_config(&self.config);
+        self.config = AuthConfig{
+            authorize_url: ui_copy(_auth_or(config.authorize_url, "")), token_url: _auth_kept(config.token_url),
+            client_id: _auth_kept(config.client_id), scope: _auth_kept(config.scope), redirect: _auth_kept(config.redirect),
+            web_redirect: _auth_kept(config.web_redirect), port: config.port, extra: _auth_kept(config.extra),
+            client_secret: _auth_kept(config.client_secret), private_session: config.private_session};
+    }
+    use_native_event("auth", void(string payload) { _auth_event(self, payload); });
+    use_link_handler(bool(string link) { return _auth_came_back(self, link); });
+    return self;
+}

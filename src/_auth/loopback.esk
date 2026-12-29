@@ -1,0 +1,97 @@
+// _auth/loopback.esk: Linux and Windows, where the browser comes back to a small server on
+// this machine only (RFC 8252, 7.3). Part of auth.esk.
+import <net>;
+import <http>;
+import <threading>;
+import <time>;
+import <atomic>;
+import <c/socket>;
+
+// The server of a sign-in. The thread owns it.
+struct _AuthLoopback { int fd; int port; string state; int turn; }
+
+// The sign-in going on, for a server left behind to stop.
+int _auth_loopback_turn;
+
+// The host's: posts an event from any thread.
+extern void ui_native_emit(string channel, string payload);
+
+// Listens on 127.0.0.1 only; null when the port is taken.
+*_AuthLoopback _auth_loopback_open(int port) {
+    _net_wsa_init();
+    const int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { return null; }
+    let at: sockaddr_in;
+    _net_fill_addr(&at, htonl((uint32)0x7f000001), (uint16)port);
+    int len = 16;
+    if (bind(fd, (*void)&at, 16) != 0 || listen(fd, 8) != 0 || getsockname(fd, (*void)&at, &len) != 0) {
+        net_close(fd);
+        return null;
+    }
+    *_AuthLoopback self = alloc<_AuthLoopback>(1);
+    self.fd = fd;
+    self.port = (int)htons(at.sin_port);
+    return self;
+}
+
+// The request's target, or null.
+bool _auth_loopback_read(int fd, String* target) {
+    net_set_recv_timeout(fd, 2000);
+    String head;
+    defer head.free();
+    char[1024] part;
+    while (head.len < 16384 && (head.len == 0 || strstr(head.data, "\r\n\r\n") == null)) {
+        const int64 n = net_recv(fd, (*uint8)&part[0], 1024);
+        if (n <= 0) { return false; }
+        head.append_bytes(&part[0], n);
+    }
+    if (strncmp(head.data, "GET /", 5) != 0) { return false; }
+    for (int64 i = 4; i < head.len && head.data[i] != ' ' && head.data[i] != '\r'; i++) { target.push(head.data[i]); }
+    return true;
+}
+
+// Waits for the browser, up to 10 minutes, and tells the app where it came back to.
+void _auth_loopback_wait(*_AuthLoopback self) {
+    const int64 until = time_monotonic_ms() + 600000;
+    bool done = false;
+    while (!done && time_monotonic_ms() < until && atomic_load(&_auth_loopback_turn) == self.turn) {
+        if (net_wait_ready(self.fd, 0, net_deadline((int64)250)) != 0) { continue; }
+        const int fd = net_accept(self.fd);
+        if (fd < 0) { continue; }
+        String target;
+        // Any program here can connect: only the one that has this sign-in's state counts.
+        if (_auth_loopback_read(fd, &target)) {
+            string query = _auth_query(target.data);
+            String state;
+            done = url_query_get(query, "state", &state) == 1 && hash_equal_str(state.cstr(), self.state) == 1;
+            state.free();
+            free(query);
+            net_send_str(fd, done
+                ? "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                  "<!doctype html><meta name=viewport content='width=device-width'><title>Done</title>"
+                  "<body style='font:18px system-ui;display:grid;place-items:center;height:90vh'>You can close this window and go back to the app."
+                : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        net_close(fd);
+        if (done) {
+            String link;
+            link.appendf("link http://127.0.0.1:%d%s", self.port, target.data);
+            ui_native_emit("auth", link.data);
+            link.free();
+        }
+        target.free();
+    }
+    net_close(self.fd);
+    if (!done && atomic_load(&_auth_loopback_turn) == self.turn) { ui_native_emit("auth", "error no answer from the browser"); }
+    free(self.state);
+    free(self);
+}
+
+// Starts it for the sign-in `state`.
+void _auth_loopback_start(*_AuthLoopback self, string state) {
+    self.state = ui_copy(state);
+    self.turn = atomic_fetch_add(&_auth_loopback_turn, 1) + 1;
+    thread_create(void() { _auth_loopback_wait(self); });
+}
+
+void _auth_loopback_stop() { atomic_fetch_add(&_auth_loopback_turn, 1); }

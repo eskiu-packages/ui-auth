@@ -1,0 +1,33 @@
+// <auth>: signing in with OAuth 2.0 and OpenID Connect, and asking for a fingerprint or a
+// face, for apps on eskiu-packages/ui.
+//
+//     *Auth google = use_auth(AuthConfig{
+//         authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+//         token_url: "https://oauth2.googleapis.com/token",
+//         client_id: "1234.apps.googleusercontent.com",
+//         scope: "openid email",
+//         redirect: "com.example.tasks://auth",
+//     }, void(AuthResult r) {
+//         if (r.ok) { secure_set("refresh", r.refresh_token); }
+//     });
+//     Button("Sign in", void() { google.sign_in(); });
+//
+// The person signs in in the system's browser, never in a view of the app: the app does not
+// see the password. The code that comes back is exchanged with PKCE, so another app that got
+// hold of it could not use it.
+import <mem>;
+import <string>;
+import <base64>;
+import <hash>;
+import <json>;
+import <random>;
+import <url>;
+import <ui>;
+
+import "_auth/request.esk";
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+#define AUTH_LOOPBACK 1
+import "_auth/loopback.esk";
+#endif
+import "_auth/session.esk";
+import "_auth/biometrics.esk";

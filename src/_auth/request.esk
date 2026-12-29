@@ -1,0 +1,129 @@
+// _auth/request.esk: the messages of OAuth, with no platform (part of auth.esk).
+
+// Who to ask and what for. `redirect` is where the browser comes back to, as registered with
+// the provider: a scheme of the app ("com.example.tasks://auth", its scheme in ui.toml's [app]
+// scheme on Android) for iOS, Android and macOS. Linux and Windows come back to
+// http://127.0.0.1:PORT/, with `port` or, when it is 0, any that is free; the web to the
+// page's own address, or `web_redirect`. With no token_url the app gets the code, for its
+// server to exchange. `extra` adds to the first request ("prompt=select_account"), already
+// encoded. `client_secret` is only for providers that ask for one from apps too: an app
+// cannot keep a secret. `private_session` asks iOS and macOS not to use the browser's cookies.
+struct AuthConfig {
+    string authorize_url; string token_url; string client_id; string scope; string redirect;
+    string web_redirect; int port; string extra; string client_secret; bool private_session;
+}
+
+// How it went, borrowed for the handler's call: copy what you keep. When not `ok`, `error` is
+// "cancelled", the provider's code ("access_denied", "invalid_grant") or what went wrong, and
+// `description` the provider's text. `body` is the whole answer, as JSON. With no token_url,
+// `code`, `verifier` and `redirect` are what the server needs to exchange it.
+struct AuthResult {
+    bool ok; string error; string description;
+    string access_token; string refresh_token; string id_token; string token_type; string scope;
+    int64 expires_in; string body;
+    string code; string verifier; string redirect;
+}
+
+string _auth_or(string text, string other) { return text == null ? other : text; }
+
+// 32 random bytes as 43 characters for a URL.
+string _auth_random() {
+    uint8[32] raw;
+    random_bytes(&raw[0], 32);
+    return _auth_url64(&raw[0], 32);
+}
+
+string _auth_url64(*uint8 raw, int n) {
+    *uint8 out = alloc<uint8>(base64_encoded_len(n) + 1);
+    out[base64url_encode(raw, n, out)] = 0;
+    return (string)out;
+}
+
+// The S256 challenge of a PKCE verifier (RFC 7636).
+string auth_challenge(string verifier) {
+    uint8[32] digest;
+    hash_sha256((*uint8)verifier, strlen(verifier), &digest[0]);
+    return _auth_url64(&digest[0], 32);
+}
+
+// The URL that starts it (owned).
+string _auth_authorize_url(AuthConfig config, string redirect, string state, string verifier) {
+    String url;
+    url.append(config.authorize_url);
+    url_query_add(&url, "response_type", "code");
+    url_query_add(&url, "client_id", _auth_or(config.client_id, ""));
+    url_query_add(&url, "redirect_uri", redirect);
+    if (config.scope != null) { url_query_add(&url, "scope", config.scope); }
+    url_query_add(&url, "state", state);
+    string challenge = auth_challenge(verifier);
+    url_query_add(&url, "code_challenge", challenge);
+    free(challenge);
+    url_query_add(&url, "code_challenge_method", "S256");
+    if (config.extra != null && config.extra[0] != 0) { url.append("&"); url.append(config.extra); }
+    return url.data;
+}
+
+// Whether `link` is `redirect` with something after it.
+bool _auth_is_redirect(string link, string redirect) {
+    const int64 n = strlen(redirect);
+    if (strncmp(link, redirect, (size_t)n) != 0) { return false; }
+    return link[n] == 0 || link[n] == '?' || link[n] == '#' || (link[n] == '/' && (link[n + 1] == '?' || link[n + 1] == 0));
+}
+
+// The query of a link, or its fragment when it has no query. Owned.
+string _auth_query(string link) {
+    String out;
+    out.append("");
+    int64 at = 0;
+    while (link[at] != 0 && link[at] != '?' && link[at] != '#') { at++; }
+    if (link[at] == 0) { return out.data; }
+    at++;
+    while (link[at] != 0 && link[at] != '#') { out.push(link[at]); at++; }
+    return out.data;
+}
+
+// The form that exchanges a code, or a refresh token, for tokens (owned).
+string _auth_token_form(AuthConfig config, string grant, string value, string redirect, string verifier) {
+    String form;
+    // url_query_add starts with the ? of a URL.
+    url_query_add(&form, "grant_type", grant);
+    if (redirect != null) {
+        url_query_add(&form, "code", value);
+        url_query_add(&form, "redirect_uri", redirect);
+        url_query_add(&form, "code_verifier", verifier);
+    } else { url_query_add(&form, "refresh_token", value); }
+    url_query_add(&form, "client_id", _auth_or(config.client_id, ""));
+    if (config.client_secret != null) { url_query_add(&form, "client_secret", config.client_secret); }
+    string text = ui_copy(form.data[0] == '?' || form.data[0] == '&' ? form.data + 1 : form.data);
+    form.free();
+    return text;
+}
+
+string _auth_text(*JsonValue from, string key) {
+    *JsonValue value = JsonValue_get(from, key);
+    return value == null || value.kind != JString ? null : JsonValue_as_cstr(value);
+}
+
+// The answer of the token endpoint. `keep` holds what the result points to: free it after.
+AuthResult _auth_read_tokens(int status, string body, string failed, **JsonValue keep) {
+    AuthResult r = AuthResult{body: body};
+    *keep = null;
+    if (status == 0) { r.error = failed != null && failed[0] != 0 ? failed : "the request failed"; return r; }
+    *JsonValue answer = body == null ? null : json_parse(body);
+    *keep = answer;
+    if (answer != null) {
+        r.error = _auth_text(answer, "error");
+        r.description = _auth_text(answer, "error_description");
+        r.access_token = _auth_text(answer, "access_token");
+        r.refresh_token = _auth_text(answer, "refresh_token");
+        r.id_token = _auth_text(answer, "id_token");
+        r.token_type = _auth_text(answer, "token_type");
+        r.scope = _auth_text(answer, "scope");
+        r.expires_in = JsonValue_as_int(JsonValue_get(answer, "expires_in"));
+    }
+    if (r.error == null && (status < 200 || status > 299 || (r.access_token == null && r.id_token == null))) {
+        r.error = "the provider gave no token";
+    }
+    r.ok = r.error == null;
+    return r;
+}

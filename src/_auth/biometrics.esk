@@ -1,0 +1,52 @@
+// _auth/biometrics.esk: a fingerprint or a face (part of auth.esk).
+
+// What the device can ask for: nothing (no sensor, or none set up), a fingerprint, a face, or
+// one it does not say which (Android with several, Windows Hello).
+enum BiometricKind { BiometricNone, BiometricFingerprint, BiometricFace, BiometricOther }
+
+// How it went: it is them, they cancelled, it was not recognized too many times, there is
+// nothing to ask with, or it failed.
+enum BiometricStatus { BiometricOk, BiometricCancelled, BiometricLocked, BiometricUnavailable, BiometricFailed }
+
+// The platform's side (native/*). The answer comes on the "biometric" channel, one word.
+extern int biometric_native_kind();
+extern void biometric_native_check(string reason, int allow_passcode);
+
+// What the device can ask for now. BiometricNone on Linux and the web.
+int biometric_kind() { return biometric_native_kind(); }
+
+// Asks the person to show it is them. `reason` is shown to them ("Open your notes"). With
+// `allow_passcode` the device's code or password will do too, also when there is no sensor.
+// The answer comes to use_biometrics.
+//
+// It says that who holds the device can unlock it, to the app and nobody else: it protects no
+// data by itself, and a server cannot rely on it.
+void biometric_check(string reason, bool allow_passcode) {
+    biometric_native_check(reason == null || reason[0] == 0 ? "Confirm it is you" : reason, allow_passcode ? 1 : 0);
+}
+
+int _biometric_read(string payload) {
+    if (strcmp(payload, "ok") == 0) { return BiometricOk; }
+    if (strcmp(payload, "cancelled") == 0) { return BiometricCancelled; }
+    if (strcmp(payload, "locked") == 0) { return BiometricLocked; }
+    if (strcmp(payload, "unavailable") == 0) { return BiometricUnavailable; }
+    return BiometricFailed;
+}
+
+struct _BiometricHeld { fn(int)->void handler; }
+
+void _biometric_release(escaping fn(int)->void handler) { free_closure(handler); }
+
+// Gets the BiometricStatus of each biometric_check while the scope is mounted.
+void use_biometrics(escaping fn(int)->void on_status) {
+    static int tag;
+    *Slot slot = ui_slot(10, &tag);
+    *_BiometricHeld held = (*_BiometricHeld)slot.data;
+    if (held == null) {
+        held = alloc<_BiometricHeld>(1);
+        slot.data = held;
+        slot.dispose = void() { _biometric_release(held.handler); free(held); };
+    } else { _biometric_release(held.handler); }
+    held.handler = on_status;
+    use_native_event("biometric", void(string payload) { held.handler(_biometric_read(payload)); });
+}
