@@ -1,0 +1,11 @@
+[app]
+name = "Sign in"
+id = "org.eskiu.signin"
+scheme = "org.eskiu.signin"
+
+# A public client of your provider: register org.eskiu.signin://auth, http://127.0.0.1 and the
+# page's address as its redirects.
+[env]
+AUTHORIZE_URL = "https://id.example.com/authorize"
+TOKEN_URL = "https://id.example.com/token"
+CLIENT_ID = "signin"

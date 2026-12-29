@@ -1,0 +1,26 @@
+// Signs in with the provider of ui.toml, and asks for a fingerprint or a face.
+import <ui>;
+import <auth>;
+
+void SignIn() {
+    *Signal<string> message = use_signal<string>("Signed out");
+    *Auth auth = use_auth(AuthConfig{
+        authorize_url: ui_config("AUTHORIZE_URL"), token_url: ui_config("TOKEN_URL"), client_id: ui_config("CLIENT_ID"),
+        scope: "openid profile", redirect: "org.eskiu.signin://auth",
+    }, void(AuthResult r) {
+        // The tokens are borrowed: a real app keeps refresh_token with <securestore>.
+        if (r.ok) { message.set("Signed in"); return; }
+        message.set(strcmp(r.error, "cancelled") == 0 ? "Cancelled" : "The provider refused");
+    });
+    use_biometrics(void(int status) { message.set(status == BiometricOk ? "It is you" : "Not confirmed"); });
+    Column(Style{padding: 32, gap: 16}) {
+        Text(message.get());
+        if (auth.busy) { Button("Cancel", void() { auth.cancel(); }); }
+        else { Button("Sign in", void() { auth.sign_in(); }); }
+        if (biometric_kind() != BiometricNone) { Button("Confirm", void() { biometric_check("Confirm it is you", true); }); }
+    }
+}
+
+void ui_app_start(int which) { ui_mount() { SignIn(); } }
+
+void ui_app_stop() {}
